@@ -41,6 +41,7 @@ if (!settings.v) {
 
 let memos = [];
 let models = null;          // OpenRouter model list
+let audioModels = [];       // models that can transcribe, Whisper-style first
 let currentReport = null;   // {date, markdown, transcripts, created}
 let gToken = null, gTokenExp = 0, tokenClient = null;
 
@@ -558,7 +559,7 @@ async function saveToDrive() {
 
 /* ---------- settings ---------- */
 function openSettings() {
-  $('s-key').value = settings.key; $('s-stt-model').value = sttModel(); $('s-report-model').value = reportModel();
+  $('s-key').value = settings.key; fillSttSelect(); $('s-report-model').value = reportModel();
   $('s-start').value = settings.start; $('s-end').value = settings.end;
   $('s-folder').value = settings.folder; $('s-client').value = settings.clientId;
   $('s-instructions').value = settings.instructions;
@@ -569,7 +570,7 @@ function closeSettings() { $('view-settings').hidden = true; }
 function saveSettings() {
   const clientChanged = $('s-client').value.trim() !== settings.clientId;
   settings = {
-    key: $('s-key').value.trim(), sttModel: $('s-stt-model').value.trim(), reportModel: $('s-report-model').value.trim(),
+    key: $('s-key').value.trim(), sttModel: $('s-stt-model').value, reportModel: $('s-report-model').value.trim(),
     start: $('s-start').value || '18:00', end: $('s-end').value || '10:00',
     folder: $('s-folder').value.trim(), clientId: $('s-client').value.trim(),
     instructions: $('s-instructions').value.trim() || DEFAULT_INSTRUCTIONS,
@@ -589,7 +590,7 @@ async function loadModels() {
     && /(^|,)(text|transcription)(,|$)/.test(((m.architecture && m.architecture.output_modalities) || []).join(',')));
   // Speech-to-text models (Whisper etc.) first, then chat models that can listen.
   audio.sort((a, b) => isStt(b.id) - isStt(a.id));
-  $('audio-models').innerHTML = audio.map(m => `<option value="${esc(m.id)}">${esc(m.name || '')}</option>`).join('');
+  audioModels = audio;
   $('all-models').innerHTML = models.filter(m => ((m.architecture && m.architecture.output_modalities) || ['text']).includes('text')).map(m => `<option value="${esc(m.id)}">${esc(m.name || '')}</option>`).join('');
   // If the built-in defaults aren't on OpenRouter, pick the newest sensible ones instead.
   if (!settings.reportModel && !models.some(m => m.id === DEFAULT_REPORT)) {
@@ -601,15 +602,23 @@ async function loadModels() {
     if (g) { settings.sttModel = g.id; store.set('settings', settings); }
   }
   if (!$('view-settings').hidden) {
-    if (!$('s-stt-model').value || $('s-stt-model').value === DEFAULT_STT) $('s-stt-model').value = sttModel();
+    fillSttSelect();
     if (!$('s-report-model').value || $('s-report-model').value === DEFAULT_REPORT) $('s-report-model').value = reportModel();
   }
   return models;
 }
+function fillSttSelect() {
+  const sel = $('s-stt-model'), cur = sel.value || sttModel();
+  const list = audioModels.length ? audioModels.filter(m => !/:batch$/.test(m.id)) : [{ id: cur, name: '' }];
+  if (!list.some(m => m.id === cur)) list.unshift({ id: cur, name: '' });
+  const label = m => (m.name ? m.name.replace(/^[^:]+:\s*/, '') : m.id) + (isStt(m.id) ? '' : ' (chat model)');
+  sel.innerHTML = list.map(m => `<option value="${esc(m.id)}">${esc(label(m))}</option>`).join('');
+  sel.value = cur;
+}
 function checkModels() {
   const el = $('model-check');
   if (!models) { el.textContent = 'Could not load the OpenRouter model list (offline?). Model names are not checked.'; return; }
-  const stt = $('s-stt-model').value.trim(), rep = $('s-report-model').value.trim();
+  const stt = $('s-stt-model').value, rep = $('s-report-model').value.trim();
   const sm = models.find(m => m.id === stt), rm = models.find(m => m.id === rep);
   const probs = [];
   if (!sm) probs.push(`“${stt}” is not on OpenRouter.`);

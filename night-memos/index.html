@@ -12,7 +12,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" href="icon-192.png">
-<link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="styles.css?v=3">
 </head>
 <body>
 <header class="top">
@@ -84,9 +84,8 @@
     </label>
     <p class="muted small">Saved only in this browser on this phone. Never in the code.</p>
     <label>Transcription model (Whisper by default)
-      <input type="text" id="s-stt-model" list="audio-models" autocomplete="off" spellcheck="false">
+      <select id="s-stt-model"></select>
     </label>
-    <datalist id="audio-models"></datalist>
     <label>Report model
       <input type="text" id="s-report-model" list="all-models" autocomplete="off" spellcheck="false">
     </label>
@@ -121,10 +120,11 @@
       <button class="primary" id="btn-save-settings">Save</button>
       <button class="danger" id="btn-forget">Forget key &amp; data</button>
     </div>
+    <p class="muted small">App version 3</p>
   </div>
 </div>
 
 <div id="toast" class="toast" hidden></div>
-<script src="app.js"></script>
+<script src="app.js?v=3"></script>
 </body>
 </html>
