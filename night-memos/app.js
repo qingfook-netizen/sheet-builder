@@ -4,7 +4,7 @@
    openrouter.ai and googleapis.com. */
 
 const OR_BASE = 'https://openrouter.ai/api/v1';
-const DEFAULT_STT = 'google/gemini-2.5-flash';
+const DEFAULT_STT = 'google/gemini-helium';
 const DEFAULT_REPORT = 'anthropic/claude-sonnet-5.5';
 const DRIVE_SCOPES = 'https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file';
 const DIRECT_MAX = 15 * 1024 * 1024;   // mp3/wav this small are sent as-is
@@ -543,11 +543,12 @@ async function loadModels() {
   $('all-models').innerHTML = models.map(m => `<option value="${esc(m.id)}">${esc(m.name || '')}</option>`).join('');
   // If the built-in defaults aren't on OpenRouter, pick the newest sensible ones instead.
   if (!settings.reportModel && !models.some(m => m.id === DEFAULT_REPORT)) {
-    const s = models.find(m => /^anthropic\/claude-sonnet/.test(m.id)) || models.find(m => /^anthropic\/claude.*sonnet/.test(m.id));
+    const s = models.find(m => /^anthropic\/claude-sonnet-[\d.]+$/.test(m.id));
     if (s) { settings.reportModel = s.id; store.set('settings', settings); }
   }
   if (!settings.sttModel && !audio.some(m => m.id === DEFAULT_STT)) {
-    const g = audio.find(m => /^google\/gemini.*flash/.test(m.id)) || audio[0];
+    // Plain Google Gemini ids only: no ":batch" (too slow) and no "~...-latest" aliases.
+    const g = audio.find(m => /^google\/gemini-[\w.-]+$/.test(m.id) && m.pricing && m.pricing.audio);
     if (g) { settings.sttModel = g.id; store.set('settings', settings); }
   }
   if (!$('view-settings').hidden) {
