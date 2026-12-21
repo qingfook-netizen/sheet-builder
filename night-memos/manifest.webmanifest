@@ -1,7 +1,7 @@
 {
-  "name": "Night Memos",
-  "short_name": "Night Memos",
-  "description": "Turn last night's voice memos into a report.",
+  "name": "Voice Memos",
+  "short_name": "Voice Memos",
+  "description": "Transcribe voice memos to Markdown and summarize them.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

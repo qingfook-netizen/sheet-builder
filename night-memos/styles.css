@@ -11,7 +11,7 @@ body { padding: env(safe-area-inset-top) 0 calc(24px + env(safe-area-inset-botto
 main { max-width: 640px; margin: 0 auto; padding: 0 14px; }
 .top { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; justify-content: space-between;
   max-width: 640px; margin: 0 auto; padding: 12px 16px; background: var(--bg); }
-h1 { font-size: 22px; margin: 0; } h1::before { content: "☾ "; color: var(--moon); }
+h1 { font-size: 22px; margin: 0; }
 h2 { font-size: 17px; margin: 0 0 8px; } h3 { font-size: 14px; text-transform: uppercase; letter-spacing: .06em;
   color: var(--muted); margin: 22px 0 8px; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 14px; margin: 0 0 14px; }
@@ -28,7 +28,7 @@ button:disabled { opacity: .5; cursor: default; }
 .link { background: none; color: var(--accent); padding: 6px 4px; min-height: 0; font-weight: 500; }
 .icon-btn { background: none; color: var(--text); font-size: 24px; padding: 4px 8px; min-height: 0; }
 .muted { color: var(--muted); } .small { font-size: 13px; margin: 8px 0 0; }
-input, textarea { width: 100%; font: inherit; color: var(--text); background: #12141c; border: 1px solid var(--line);
+input, textarea, select { width: 100%; font: inherit; color: var(--text); background: #12141c; border: 1px solid var(--line);
   border-radius: 10px; padding: 11px 12px; margin-top: 4px; }
 textarea { font-size: 14px; resize: vertical; }
 label { display: block; font-size: 14px; color: var(--muted); margin: 10px 0 0; }
@@ -62,3 +62,5 @@ label { display: block; font-size: 14px; color: var(--muted); margin: 10px 0 0; 
 .toast { position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom)); transform: translateX(-50%);
   background: #2a2f47; color: var(--text); padding: 10px 16px; border-radius: 12px; z-index: 30; max-width: 90vw;
   box-shadow: 0 6px 24px rgba(0,0,0,.4); }
+.gap-sm { margin-top: 10px; } .big + .row { margin-top: 10px; } label.button { color: var(--accent-ink); }
+select { appearance: none; -webkit-appearance: none; background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%); background-position: calc(100% - 18px) 50%, calc(100% - 13px) 50%; background-size: 5px 5px; background-repeat: no-repeat; padding-right: 32px; }

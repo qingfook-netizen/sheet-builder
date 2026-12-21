@@ -1,49 +1,47 @@
 'use strict';
-/* Night Memos: last night's voice memos -> transcripts (audio model via OpenRouter) -> report (Claude via OpenRouter).
-   Everything runs in the browser. The OpenRouter key and Google token never leave this device except to
-   openrouter.ai and googleapis.com. */
+/* Voice Memos: voice memos -> one Markdown transcript per memo (Whisper via OpenRouter) -> a summary
+   Markdown file written from those transcripts (Claude Sonnet via OpenRouter) -> saved to Google Drive
+   through the phone's Share menu. Everything runs in the browser; the OpenRouter key stays on this phone. */
 
 const OR_BASE = 'https://openrouter.ai/api/v1';
 const DEFAULT_STT = 'openai/whisper-large-v3';
 const DEFAULT_REPORT = 'anthropic/claude-sonnet-5.5';
-const DRIVE_SCOPES = 'https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file';
 const DIRECT_MAX = 15 * 1024 * 1024;   // mp3/wav this small are sent as-is to chat models
 const STT_DIRECT_MAX = 10 * 1024 * 1024; // files this small go to Whisper-style models as they are
 const CHUNK_SECONDS = 300;              // longer audio is split into 5-minute pieces
 const RATE = 16000;
 
-const DEFAULT_INSTRUCTIONS = `Write the report in Markdown, in the same language I spoke in.
-Sections:
-## Summary: 3-5 sentences on what last night was about.
+const DEFAULT_INSTRUCTIONS = `Write in Markdown, in the same language I spoke in.
+Start with:
+## Key points: the most important points across all memos, as bullets, most important first.
+Then:
+## Summary by topic: group everything I said by topic. Summarize each topic fully: keep every idea, reason, example, number, name, date and decision, and the context around it. Shorten the wording, never the content. Mention which memo each point came from.
 ## To-dos: concrete action items as "- [ ]" bullets, with who/when if I said it.
-## Ideas & thoughts: the main ideas grouped by topic, keeping my own words where they matter.
+## Decisions: anything I decided or concluded.
+## Open questions: things I was unsure about or wanted to check.
 ## People, places & things mentioned
-## Open questions: things I was unsure about or wanted to look up.
-## Timeline: one line per memo with its time and what it was about.
-Leave out any section that would be empty. Do not invent anything that is not in the memos. Mark words you can't make out as [unclear].`;
+Leave out any section that would be empty. Do not invent anything that is not in the memos. Keep words marked [unclear] as they are.`;
 
 const $ = id => document.getElementById(id);
 const store = {
   get(k, d) { try { const v = localStorage.getItem('nm.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { localStorage.setItem('nm.' + k, JSON.stringify(v)); },
+  set(k, v) { try { localStorage.setItem('nm.' + k, JSON.stringify(v)); return true; } catch { return false; } },
   del(k) { localStorage.removeItem('nm.' + k); },
 };
 
-let settings = Object.assign({
-  key: '', sttModel: '', reportModel: '', start: '18:00', end: '10:00',
-  folder: '', clientId: '', instructions: DEFAULT_INSTRUCTIONS,
-}, store.get('settings', {}));
-// v2: transcription moved to Whisper. Drop an old Gemini choice that was only ever the default.
-if (!settings.v) {
-  if (/^google\/gemini-(2\.5-flash|helium)$/.test(settings.sttModel || '')) settings.sttModel = '';
-  settings.v = 2; store.set('settings', settings);
+let settings = Object.assign({ key: '', sttModel: '', reportModel: '', instructions: DEFAULT_INSTRUCTIONS }, store.get('settings', {}));
+if ((settings.v || 0) < 2 && /^google\/gemini-(2\.5-flash|helium)$/.test(settings.sttModel || '')) settings.sttModel = '';
+if ((settings.v || 0) < 4) {
+  // v4: no more "last night" report; an old default prompt is replaced by the new one.
+  if (/last night/i.test(settings.instructions || '')) settings.instructions = DEFAULT_INSTRUCTIONS;
+  delete settings.start; delete settings.end; delete settings.folder; delete settings.clientId;
+  settings.v = 4; store.set('settings', settings);
 }
 
 let memos = [];
 let models = null;          // OpenRouter model list
 let audioModels = [];       // models that can transcribe, Whisper-style first
-let currentReport = null;   // {date, markdown, transcripts, created}
-let gToken = null, gTokenExp = 0, tokenClient = null;
+let current = null;         // {id, created, files: [{name, text}], summary}
 
 /* ---------- small helpers ---------- */
 function toast(msg, ms = 2600) {
@@ -53,29 +51,12 @@ function toast(msg, ms = 2600) {
 function esc(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 function pad(n) { return String(n).padStart(2, '0'); }
 function ymd(d) { return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; }
+function stamp(d) { return `${ymd(d)} ${pad(d.getHours())}${pad(d.getMinutes())}`; }
 function hm(d) { return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); }
 function fmtDay(d) { return d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }); }
 function fmtSize(b) { return b > 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB'; }
 function sttModel() { return settings.sttModel || DEFAULT_STT; }
 function reportModel() { return settings.reportModel || DEFAULT_REPORT; }
-
-/* ---------- the night window ---------- */
-function nightWindow() {
-  const [y, m, d] = $('night-date').value.split('-').map(Number);
-  const [sh, sm] = settings.start.split(':').map(Number);
-  const [eh, em] = settings.end.split(':').map(Number);
-  const start = new Date(y, m - 1, d, sh, sm);
-  let end = new Date(y, m - 1, d, eh, em);
-  if (end <= start) end = new Date(y, m - 1, d + 1, eh, em);
-  return { start, end };
-}
-function inWindow(t) { if (!t) return null; const w = nightWindow(); return t >= w.start && t < w.end; }
-function updateWindowLabel() {
-  const w = nightWindow();
-  $('window-label').textContent = `${fmtDay(w.start)} ${hm(w.start)} → ${fmtDay(w.end)} ${hm(w.end)}`;
-  memos.forEach(mm => { const iw = inWindow(mm.time); if (iw !== null) mm.checked = iw; });
-  renderMemos();
-}
 
 /* Recording time from the file name, e.g. Recording_20261220_233012.m4a, 2026-12-20 23.30.12.m4a */
 function timeFromName(name) {
@@ -91,8 +72,7 @@ function addMemo(mm) {
   if (memos.some(o => o.key === mm.key)) return;
   const cached = store.get('tx.' + mm.key, null);
   if (cached) { mm.transcript = cached; mm.state = 'done'; }
-  const iw = inWindow(mm.time);
-  mm.checked = iw === null ? true : iw;
+  mm.checked = true;
   memos.push(mm);
 }
 function sortMemos() {
@@ -105,13 +85,11 @@ function renderMemos() {
   const ul = $('memo-list'); ul.innerHTML = '';
   memos.forEach((mm, i) => {
     const li = document.createElement('li');
-    const iw = inWindow(mm.time);
-    if (iw === false) li.className = 'out-window';
-    const when = mm.time ? `${fmtDay(mm.time)} ${hm(mm.time)} <span title="where the time came from">(${mm.timeSource})</span>` : 'time unknown';
+    const when = mm.time ? `${fmtDay(mm.time)} ${hm(mm.time)}` : 'time unknown';
     const st = { done: ['st-done', 'transcribed'], work: ['st-work', mm.progress || 'working…'], err: ['st-err', mm.error || 'failed'] }[mm.state];
     li.innerHTML = `<input type="checkbox" ${mm.checked ? 'checked' : ''} aria-label="include">
       <div class="memo-main"><div class="memo-name">${esc(mm.name)}</div>
-      <div class="memo-sub">${when}${mm.size ? ' · ' + fmtSize(mm.size) : ''}${iw === false ? ' · outside last night' : ''}</div>
+      <div class="memo-sub">${when}${mm.size ? ' · ' + fmtSize(mm.size) : ''}</div>
       ${st ? `<div class="memo-state ${st[0]}">${esc(st[1])}</div>` : ''}</div>`;
     li.querySelector('input').addEventListener('change', e => { memos[i].checked = e.target.checked; renderMemos(); });
     ul.appendChild(li);
@@ -131,90 +109,7 @@ function onFiles(list) {
   sortMemos(); renderMemos();
 }
 
-/* ---------- Google Drive ---------- */
-function folderId(link) {
-  const s = (link || '').trim();
-  const m = s.match(/\/folders\/([\w-]+)/) || s.match(/[?&]id=([\w-]+)/);
-  if (m) return m[1];
-  return /^[\w-]{10,}$/.test(s) ? s : '';
-}
-function loadGis() {
-  if (!settings.clientId || tokenClient) return;
-  const boot = () => {
-    tokenClient = google.accounts.oauth2.initTokenClient({
-      client_id: settings.clientId, scope: DRIVE_SCOPES, callback: () => {},
-    });
-  };
-  if (window.google && google.accounts) return boot();
-  if (document.getElementById('gis')) return;
-  const s = document.createElement('script');
-  s.id = 'gis'; s.src = 'https://accounts.google.com/gsi/client'; s.async = true; s.onload = boot;
-  document.head.appendChild(s);
-}
-// Must be called straight from a tap, or the phone blocks the Google sign-in popup.
-function driveToken() {
-  if (gToken && Date.now() < gTokenExp - 60000) return Promise.resolve(gToken);
-  if (!tokenClient) return Promise.reject(new Error('Google sign-in is still loading. Try again in a second.'));
-  return new Promise((resolve, reject) => {
-    tokenClient.callback = r => {
-      if (r.error) return reject(new Error('Google sign-in: ' + r.error));
-      gToken = r.access_token; gTokenExp = Date.now() + (r.expires_in || 3600) * 1000; resolve(gToken);
-    };
-    tokenClient.error_callback = e => reject(new Error('Google sign-in: ' + (e.message || e.type || 'cancelled')));
-    tokenClient.requestAccessToken({ prompt: gToken ? '' : undefined });
-  });
-}
-async function gfetch(url, opts = {}) {
-  const tok = await driveToken();
-  const res = await fetch(url, { ...opts, headers: { ...(opts.headers || {}), Authorization: 'Bearer ' + tok } });
-  if (!res.ok) {
-    let msg = res.status + ' ' + res.statusText;
-    try { const j = await res.json(); msg = (j.error && j.error.message) || msg; } catch {}
-    const err = new Error('Google Drive: ' + msg); err.status = res.status; throw err;
-  }
-  return res;
-}
-async function loadFromDrive() {
-  const id = folderId(settings.folder);
-  if (!settings.clientId || !id) {
-    toast('Add the Drive folder link and Google Client ID in Settings first.');
-    openSettings(); return;
-  }
-  const tokenP = driveToken(); // start sign-in inside the tap
-  $('btn-drive').disabled = true; $('btn-drive').textContent = 'Loading…';
-  try {
-    await tokenP;
-    const w = nightWindow();
-    const from = new Date(w.start.getTime() - 2 * 864e5).toISOString();
-    const to = new Date(w.end.getTime() + 2 * 864e5).toISOString();
-    const q = `'${id}' in parents and trashed=false and createdTime > '${from}' and createdTime < '${to}' and ` +
-      `(mimeType contains 'audio/' or mimeType = 'video/mp4' or mimeType = 'video/3gpp' or mimeType = 'video/webm' or mimeType = 'application/octet-stream')`;
-    const url = 'https://www.googleapis.com/drive/v3/files?' + new URLSearchParams({
-      q, fields: 'files(id,name,size,mimeType,createdTime)', orderBy: 'createdTime', pageSize: '200',
-      supportsAllDrives: 'true', includeItemsFromAllDrives: 'true',
-    });
-    const j = await (await gfetch(url)).json();
-    const files = j.files || [];
-    files.forEach(f => {
-      const fromName = timeFromName(f.name);
-      addMemo({
-        key: 'drive:' + f.id, driveId: f.id, name: f.name, size: +f.size || 0, mime: f.mimeType,
-        time: fromName || new Date(f.createdTime), timeSource: fromName ? 'from name' : 'upload time',
-      });
-    });
-    sortMemos(); renderMemos();
-    toast(files.length ? `Found ${files.length} audio file${files.length > 1 ? 's' : ''} around that night.` : 'No audio files in that folder around that night.');
-  } catch (e) {
-    toast(e.message, 5000);
-  } finally {
-    $('btn-drive').disabled = false; $('btn-drive').textContent = 'Load from Google Drive';
-  }
-}
-async function memoBlob(mm) {
-  if (mm.file) return mm.file;
-  const res = await gfetch(`https://www.googleapis.com/drive/v3/files/${mm.driveId}?alt=media&supportsAllDrives=true`);
-  return res.blob();
-}
+function memoBlob(mm) { return Promise.resolve(mm.file); }
 
 /* ---------- audio preparation ---------- */
 function blobToBase64(blob) {
@@ -385,17 +280,28 @@ async function transcribe(mm) {
   store.set('tx.' + mm.key, mm.transcript);
   renderMemos();
 }
-function transcriptsText(list) {
-  return list.map((mm, i) => `### Memo ${i + 1} · ${mm.time ? fmtDay(mm.time) + ' ' + hm(mm.time) : 'time unknown'} · ${mm.name}\n${mm.transcript}`).join('\n\n');
+/* ---------- Markdown files ---------- */
+function baseName(name) { return name.replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]+/g, '-').trim() || 'memo'; }
+function transcriptMd(mm) {
+  return `# ${baseName(mm.name)}\n\n` +
+    `- Recorded: ${mm.time ? fmtDay(mm.time) + ' ' + hm(mm.time) + (mm.timeSource === 'file time' ? ' (file time)' : '') : 'unknown'}\n` +
+    `- Audio file: ${mm.name}\n- Transcribed with: ${sttModel()}\n\n## Transcript\n\n${mm.transcript}\n`;
 }
-async function streamReport(list, onText) {
-  const w = nightWindow();
-  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const sys = `You turn a person's late-night voice memos into a clear report they read the next morning.\n\n${settings.instructions}`;
-  const user = `Night of ${fmtDay(w.start)} (${hm(w.start)} to ${fmtDay(w.end)} ${hm(w.end)}, timezone ${tz}). ${list.length} memo${list.length > 1 ? 's' : ''}, in time order. Times marked "upload time" are when the file reached Drive, not when it was recorded.\n\n${transcriptsText(list)}`;
+function transcriptFiles(list) {
+  const used = {};
+  return list.map(mm => {
+    let n = `${baseName(mm.name)} - transcript.md`;
+    if (used[n]) n = n.replace(/\.md$/, ` (${++used[n]}).md`); else used[n] = 1;
+    return { name: n, text: transcriptMd(mm) };
+  });
+}
+async function streamSummary(files, onText) {
+  const sys = `You read a person's voice memo transcripts (Markdown files) and write a summary they can rely on instead of re-listening. Losing context is the worst mistake: keep every point, with its reasons and details, only in fewer words.\n\n${settings.instructions}`;
+  const user = `${files.length} voice memo transcript${files.length > 1 ? 's' : ''}, in recording order:\n\n` +
+    files.map(f => `<file name="${f.name}">\n${f.text}\n</file>`).join('\n\n');
   const res = await fetch(OR_BASE + '/chat/completions', {
     method: 'POST', headers: orHeaders(),
-    body: JSON.stringify({ model: reportModel(), stream: true, max_tokens: 16000,
+    body: JSON.stringify({ model: reportModel(), stream: true, max_tokens: 32000,
       messages: [{ role: 'system', content: sys }, { role: 'user', content: user }] }),
   });
   if (!res.ok) throw await orError(res);
@@ -424,14 +330,12 @@ async function streamReport(list, onText) {
   return full;
 }
 
+
 /* ---------- run ---------- */
 async function run() {
   if (!settings.key) { toast('Paste your OpenRouter API key in Settings first.'); openSettings(); return; }
   const list = memos.filter(m => m.checked);
   if (!list.length) { toast('Tick at least one memo.'); return; }
-  if (list.some(m => m.driveId && m.state !== 'done')) {
-    try { await driveToken(); } catch (e) { toast(e.message, 5000); return; }
-  }
   const btn = $('btn-run'); btn.disabled = true;
   let lock = null;
   try { lock = navigator.wakeLock && await navigator.wakeLock.request('screen'); } catch {}
@@ -440,23 +344,25 @@ async function run() {
     let failed = 0;
     for (const [i, mm] of list.entries()) {
       if (mm.state === 'done' && mm.transcript) continue;
-      status.textContent = `Transcribing memo ${i + 1} of ${list.length}… keep this screen open.`;
+      status.textContent = `Step 1 of 2: transcribing memo ${i + 1} of ${list.length}… keep this screen open.`;
       try { await transcribe(mm); }
       catch (e) { failed++; mm.state = 'err'; mm.error = e.message; renderMemos(); }
     }
     const ok = list.filter(m => m.state === 'done' && m.transcript);
     if (!ok.length) { status.textContent = 'No memo could be transcribed. See the errors above.'; return; }
-    status.textContent = `Writing the report${failed ? ` (${failed} memo${failed > 1 ? 's' : ''} failed and ${failed > 1 ? 'are' : 'is'} left out)` : ''}…`;
-    $('report-card').hidden = false;
+    const files = transcriptFiles(ok);
+    const created = new Date();
+    current = { id: created.getTime(), created: created.toISOString(), files, summary: '' };
+    showResult(current, true);
+    status.textContent = `Step 2 of 2: summarizing ${files.length} transcript${files.length > 1 ? 's' : ''}${failed ? ` (${failed} memo${failed > 1 ? 's' : ''} failed and ${failed > 1 ? 'are' : 'is'} left out)` : ''}…`;
     const el = $('report'); el.classList.add('streaming'); el.innerHTML = '';
-    $('transcripts').hidden = true;
     el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    const md = await streamReport(ok, t => { el.innerHTML = renderMd(t); });
+    const md = await streamSummary(files, t => { el.innerHTML = renderMd(t); });
     el.classList.remove('streaming');
-    currentReport = { id: Date.now(), date: $('night-date').value, created: new Date().toISOString(),
-      markdown: md, transcripts: transcriptsText(ok), model: reportModel() };
-    saveHistory(currentReport); showReport(currentReport);
-    status.textContent = failed ? `Done, but ${failed} memo${failed > 1 ? 's' : ''} failed. Tap the button again to retry them.` : 'Done.';
+    current.summary = `# Voice memo summary, ${fmtDay(created)} ${hm(created)}\n\n` +
+      `From ${files.length} memo${files.length > 1 ? 's' : ''}: ${ok.map(m => m.name).join(', ')}\n\n${md.trim()}\n`;
+    saveHistory(current); showResult(current);
+    status.textContent = failed ? `Done, but ${failed} memo${failed > 1 ? 's' : ''} failed. Tap the button again to retry them.` : 'Done. Tap “Save to Google Drive”.';
   } catch (e) {
     $('report').classList.remove('streaming');
     status.textContent = 'Error: ' + e.message;
@@ -466,7 +372,7 @@ async function run() {
   }
 }
 
-/* ---------- report display / history ---------- */
+/* ---------- results, saving, history ---------- */
 function renderMd(md) {
   const lines = md.replace(/\r/g, '').split('\n');
   let html = '', list = null, para = [];
@@ -493,91 +399,93 @@ function renderMd(md) {
   flushP(); flushL();
   return html;
 }
-function showReport(r) {
-  currentReport = r;
+function summaryName(r) { return `Voice memo summary ${stamp(new Date(r.created))}.md`; }
+function allFiles(r) { return (r.summary ? [{ name: summaryName(r), text: r.summary }] : []).concat(r.files); }
+function showResult(r, pending) {
+  current = r;
   $('report-card').hidden = false;
-  $('report').innerHTML = renderMd(r.markdown);
-  $('report-meta').textContent = `${r.date} · ${new Date(r.created).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}`;
-  $('transcripts').textContent = r.transcripts; $('transcripts').hidden = true;
+  if (!pending) $('report').innerHTML = renderMd(r.summary);
+  $('report-meta').textContent = new Date(r.created).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
+  const ul = $('md-files'); ul.innerHTML = '';
+  allFiles(r).forEach(f => {
+    const li = document.createElement('li');
+    li.innerHTML = `<span class="memo-name">${esc(f.name)}</span>`;
+    const b = document.createElement('button'); b.className = 'link'; b.textContent = 'View';
+    b.onclick = () => { const p = $('md-view'); p.textContent = f.text; p.hidden = false; p.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); };
+    li.appendChild(b); ul.appendChild(li);
+  });
+  $('md-view').hidden = true;
+  $('btn-save-drive').disabled = !!pending; $('btn-download').disabled = !!pending; $('btn-copy').disabled = !!pending;
+}
+function mdFile(f, type) { return new File([f.text], f.name, { type }); }
+// Android/iPhone Share menu -> Google Drive. Not every phone accepts .md for sharing, so try the
+// Markdown type, then plain text with the same .md name; downloads are the last resort.
+async function saveToDrive() {
+  if (!current || !current.summary) return;
+  const files = allFiles(current);
+  if (navigator.share && navigator.canShare) {
+    for (const type of ['text/markdown', 'text/plain']) {
+      const shared = files.map(f => mdFile(f, type));
+      if (!navigator.canShare({ files: shared })) continue;
+      try {
+        await navigator.share({ files: shared, title: summaryName(current) });
+        toast('In the Share menu, choose Drive, pick a folder, then Save.');
+        return;
+      } catch (e) {
+        if (e.name === 'AbortError') return;
+      }
+    }
+  }
+  toast('This browser can\'t share files to Drive. Downloading the .md files instead; upload them in the Drive app.', 6000);
+  download();
+}
+function download() {
+  if (!current) return;
+  allFiles(current).forEach((f, i) => setTimeout(() => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(mdFile(f, 'text/markdown'));
+    a.download = f.name; document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+  }, i * 400));
+}
+async function copySummary() {
+  if (!current || !current.summary) return;
+  try { await navigator.clipboard.writeText(current.summary); toast('Summary copied.'); }
+  catch { toast('Copy failed. Long-press the summary to select it.'); }
 }
 function saveHistory(r) {
-  const h = store.get('history', []); h.unshift(r); store.set('history', h.slice(0, 30)); renderHistory();
+  let h = store.get('history', []).filter(x => x.files); h.unshift(r); h = h.slice(0, 20);
+  while (h.length && !store.set('history', h)) h.pop(); // phone storage full: drop the oldest
+  renderHistory();
 }
 function renderHistory() {
-  const h = store.get('history', []);
+  const h = store.get('history', []).filter(x => x.files);
   $('history-card').hidden = !h.length;
   const ul = $('history'); ul.innerHTML = '';
   h.forEach(r => {
     const li = document.createElement('li');
-    li.innerHTML = `<span>Night of ${esc(r.date)}<br><span class="muted small">${new Date(r.created).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}</span></span>`;
+    li.innerHTML = `<span>${esc(new Date(r.created).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }))}<br><span class="muted small">${r.files.length} memo${r.files.length > 1 ? 's' : ''}</span></span>`;
     const b = document.createElement('button'); b.className = 'link'; b.textContent = 'Open';
-    b.onclick = () => { showReport(r); $('report-card').scrollIntoView({ behavior: 'smooth' }); };
+    b.onclick = () => { showResult(r); $('report-card').scrollIntoView({ behavior: 'smooth' }); };
     li.appendChild(b); ul.appendChild(li);
   });
-}
-async function shareReport() {
-  if (!currentReport) return;
-  const text = currentReport.markdown;
-  if (navigator.share) { try { await navigator.share({ title: `Night report ${currentReport.date}`, text }); return; } catch (e) { if (e.name === 'AbortError') return; } }
-  copyReport();
-}
-async function copyReport() {
-  if (!currentReport) return;
-  try { await navigator.clipboard.writeText(currentReport.markdown); toast('Report copied.'); }
-  catch { toast('Copy failed. Long-press the report to select it.'); }
-}
-async function saveToDrive() {
-  if (!currentReport) return;
-  if (!settings.clientId) { toast('Add the Google Client ID in Settings first.'); openSettings(); return; }
-  const tokenP = driveToken();
-  const btn = $('btn-save-drive'); btn.disabled = true;
-  try {
-    await tokenP;
-    const html = `<html><body><h1>Night report: ${esc(currentReport.date)}</h1>${renderMd(currentReport.markdown)}<hr><h2>Transcripts</h2>${renderMd(currentReport.transcripts)}</body></html>`;
-    const upload = async parents => {
-      const meta = { name: `Night report ${currentReport.date}`, mimeType: 'application/vnd.google-apps.document' };
-      if (parents) meta.parents = parents;
-      const boundary = 'nm' + Math.random().toString(36).slice(2);
-      const body = new Blob([
-        `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n`,
-        `--${boundary}\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n${html}\r\n--${boundary}--`,
-      ]);
-      const res = await gfetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,webViewLink', {
-        method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body,
-      });
-      return res.json();
-    };
-    const fid = folderId(settings.folder);
-    let j;
-    try { j = await upload(fid ? [fid] : null); }
-    catch (e) { if (fid && (e.status === 403 || e.status === 404)) j = await upload(null); else throw e; }
-    toast('Saved to Google Drive as a Google Doc.');
-    if (j.webViewLink) window.open(j.webViewLink, '_blank');
-  } catch (e) { toast(e.message, 5000); }
-  finally { btn.disabled = false; }
 }
 
 /* ---------- settings ---------- */
 function openSettings() {
   $('s-key').value = settings.key; fillSttSelect(); $('s-report-model').value = reportModel();
-  $('s-start').value = settings.start; $('s-end').value = settings.end;
-  $('s-folder').value = settings.folder; $('s-client').value = settings.clientId;
   $('s-instructions').value = settings.instructions;
   $('view-settings').hidden = false;
   loadModels().then(checkModels);
 }
 function closeSettings() { $('view-settings').hidden = true; }
 function saveSettings() {
-  const clientChanged = $('s-client').value.trim() !== settings.clientId;
   settings = {
-    key: $('s-key').value.trim(), sttModel: $('s-stt-model').value, reportModel: $('s-report-model').value.trim(),
-    start: $('s-start').value || '18:00', end: $('s-end').value || '10:00',
-    folder: $('s-folder').value.trim(), clientId: $('s-client').value.trim(),
+    v: 4, key: $('s-key').value.trim(), sttModel: $('s-stt-model').value, reportModel: $('s-report-model').value.trim(),
     instructions: $('s-instructions').value.trim() || DEFAULT_INSTRUCTIONS,
   };
   store.set('settings', settings);
-  if (clientChanged) { tokenClient = null; gToken = null; }
-  loadGis(); refreshHints(); updateWindowLabel(); closeSettings(); toast('Saved.');
+  refreshHints(); closeSettings(); toast('Saved.');
 }
 async function loadModels() {
   if (models) return models;
@@ -624,18 +532,12 @@ function checkModels() {
   if (!sm) probs.push(`“${stt}” is not on OpenRouter.`);
   else if (!((sm.architecture && sm.architecture.input_modalities) || []).includes('audio')) probs.push(`“${stt}” does not accept audio.`);
   if (!rm) probs.push(`“${rep}” is not on OpenRouter.`);
-  el.textContent = probs.length ? '⚠︎ ' + probs.join(' ') + ' Tap a field to pick from the list.' : '✓ Both models found on OpenRouter.';
+  el.textContent = probs.length ? '⚠︎ ' + probs.join(' ') + ' Pick another model from the list.' : '✓ Both models found on OpenRouter.';
 }
-function refreshHints() {
-  $('setup-hint').hidden = !!settings.key;
-  $('btn-drive').textContent = 'Load from Google Drive';
-}
+function refreshHints() { $('setup-hint').hidden = !!settings.key; }
 
 /* ---------- wire up ---------- */
 function init() {
-  const y = new Date(); y.setDate(y.getDate() - 1);
-  $('night-date').value = ymd(y);
-  $('night-date').addEventListener('change', updateWindowLabel);
   $('btn-settings').onclick = openSettings;
   $('btn-open-settings').onclick = openSettings;
   $('btn-close-settings').onclick = closeSettings;
@@ -644,19 +546,17 @@ function init() {
   $('s-stt-model').addEventListener('change', checkModels);
   $('s-report-model').addEventListener('change', checkModels);
   $('btn-forget').onclick = () => {
-    if (!confirm('Remove the API key, settings, saved transcripts and past reports from this phone?')) return;
+    if (!confirm('Remove the API key, settings, saved transcripts and past summaries from this phone?')) return;
     Object.keys(localStorage).filter(k => k.startsWith('nm.')).forEach(k => localStorage.removeItem(k));
     location.reload();
   };
   $('file-input').addEventListener('change', e => { onFiles(e.target.files); e.target.value = ''; });
-  $('btn-drive').onclick = loadFromDrive;
   $('btn-clear').onclick = () => { memos = []; renderMemos(); };
   $('btn-run').onclick = run;
-  $('btn-share').onclick = shareReport;
-  $('btn-copy').onclick = copyReport;
   $('btn-save-drive').onclick = saveToDrive;
-  $('btn-transcripts').onclick = () => { $('transcripts').hidden = !$('transcripts').hidden; };
-  refreshHints(); updateWindowLabel(); renderHistory(); loadGis(); loadModels();
+  $('btn-download').onclick = download;
+  $('btn-copy').onclick = copySummary;
+  refreshHints(); renderHistory(); loadModels();
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 init();

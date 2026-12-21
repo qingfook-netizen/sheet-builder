@@ -7,16 +7,16 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="Night Memos">
-<title>Night Memos</title>
+<meta name="apple-mobile-web-app-title" content="Voice Memos">
+<title>Voice Memos</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" href="icon-192.png">
-<link rel="stylesheet" href="styles.css?v=3">
+<link rel="stylesheet" href="styles.css?v=4">
 </head>
 <body>
 <header class="top">
-  <h1>Night Memos</h1>
+  <h1>Voice Memos</h1>
   <button id="btn-settings" class="icon-btn" aria-label="Settings">⚙︎</button>
 </header>
 
@@ -27,17 +27,9 @@
   </section>
 
   <section class="card">
-    <div class="window-line">
-      <span>Night of</span>
-      <input type="date" id="night-date">
-      <span id="window-label" class="muted"></span>
-    </div>
-    <div class="row">
-      <button id="btn-drive" class="primary">Load from Google Drive</button>
-      <label class="button secondary" for="file-input">Pick files</label>
-      <input type="file" id="file-input" accept="audio/*,.m4a,.mp3,.wav,.aac,.ogg,.opus,.flac,.webm,.amr,.3gp" multiple hidden>
-    </div>
-    <p class="muted small" id="source-hint">“Pick files” also works with Google Drive: in the file picker, open Drive (iPhone: Browse → Google Drive).</p>
+    <label class="button primary big" for="file-input">Choose voice memos</label>
+    <input type="file" id="file-input" accept="audio/*,.m4a,.mp3,.wav,.aac,.ogg,.opus,.flac,.webm,.amr,.3gp" multiple hidden>
+    <p class="muted small">To use memos in Google Drive: in the picker, tap ☰ (or Browse) → <strong>Drive</strong>, then select them. Long-press to select several.</p>
   </section>
 
   <section class="card" id="memo-card" hidden>
@@ -46,27 +38,28 @@
       <button class="link" id="btn-clear">Clear</button>
     </div>
     <ul id="memo-list" class="memo-list"></ul>
-    <button class="primary big" id="btn-run">Transcribe &amp; make report</button>
+    <button class="primary big" id="btn-run">Transcribe &amp; summarize</button>
     <p class="muted small" id="run-status"></p>
   </section>
 
   <section class="card" id="report-card" hidden>
     <div class="row space">
-      <h2>Report</h2>
+      <h2>Summary</h2>
       <span class="muted small" id="report-meta"></span>
     </div>
     <article id="report" class="report"></article>
-    <div class="row wrap">
-      <button class="secondary" id="btn-share">Share</button>
-      <button class="secondary" id="btn-copy">Copy</button>
-      <button class="secondary" id="btn-save-drive">Save to Drive</button>
-      <button class="secondary" id="btn-transcripts">Transcripts</button>
+    <button class="primary big" id="btn-save-drive">Save to Google Drive</button>
+    <div class="row wrap gap-sm">
+      <button class="secondary" id="btn-download">Download .md</button>
+      <button class="secondary" id="btn-copy">Copy summary</button>
     </div>
-    <pre id="transcripts" class="transcripts" hidden></pre>
+    <h3>Markdown files</h3>
+    <ul id="md-files" class="history"></ul>
+    <pre id="md-view" class="transcripts" hidden></pre>
   </section>
 
   <section class="card" id="history-card" hidden>
-    <h2>Past reports</h2>
+    <h2>Past summaries</h2>
     <ul id="history" class="history"></ul>
   </section>
 </main>
@@ -83,36 +76,18 @@
       <input type="password" id="s-key" autocomplete="off" placeholder="sk-or-...">
     </label>
     <p class="muted small">Saved only in this browser on this phone. Never in the code.</p>
-    <label>Transcription model (Whisper by default)
+    <label>Transcription model
       <select id="s-stt-model"></select>
     </label>
-    <label>Report model
+    <label>Summary model
       <input type="text" id="s-report-model" list="all-models" autocomplete="off" spellcheck="false">
     </label>
     <datalist id="all-models"></datalist>
     <p class="muted small" id="model-check"></p>
 
-    <h3>Last night</h3>
-    <div class="row">
-      <label class="half">Starts at
-        <input type="time" id="s-start" value="18:00">
-      </label>
-      <label class="half">Ends next day at
-        <input type="time" id="s-end" value="10:00">
-      </label>
-    </div>
-
-    <h3>Google Drive</h3>
-    <label>Folder link
-      <input type="url" id="s-folder" placeholder="https://drive.google.com/drive/folders/..." spellcheck="false">
-    </label>
-    <label>Google OAuth Client ID
-      <input type="text" id="s-client" placeholder="....apps.googleusercontent.com" spellcheck="false">
-    </label>
-
-    <h3>Report</h3>
-    <label>What the report should contain
-      <textarea id="s-instructions" rows="9"></textarea>
+    <h3>Summary</h3>
+    <label>What the summary should contain
+      <textarea id="s-instructions" rows="11"></textarea>
     </label>
     <button class="link" id="btn-reset-instructions">Reset to default</button>
 
@@ -120,11 +95,11 @@
       <button class="primary" id="btn-save-settings">Save</button>
       <button class="danger" id="btn-forget">Forget key &amp; data</button>
     </div>
-    <p class="muted small">App version 3</p>
+    <p class="muted small">App version 4</p>
   </div>
 </div>
 
 <div id="toast" class="toast" hidden></div>
-<script src="app.js?v=3"></script>
+<script src="app.js?v=4"></script>
 </body>
 </html>
