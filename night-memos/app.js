@@ -4,10 +4,11 @@
    openrouter.ai and googleapis.com. */
 
 const OR_BASE = 'https://openrouter.ai/api/v1';
-const DEFAULT_STT = 'google/gemini-helium';
+const DEFAULT_STT = 'openai/whisper-large-v3';
 const DEFAULT_REPORT = 'anthropic/claude-sonnet-5.5';
 const DRIVE_SCOPES = 'https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file';
-const DIRECT_MAX = 15 * 1024 * 1024;   // mp3/wav this small are sent as-is
+const DIRECT_MAX = 15 * 1024 * 1024;   // mp3/wav this small are sent as-is to chat models
+const STT_DIRECT_MAX = 10 * 1024 * 1024; // files this small go to Whisper-style models as they are
 const CHUNK_SECONDS = 300;              // longer audio is split into 5-minute pieces
 const RATE = 16000;
 
@@ -32,6 +33,11 @@ let settings = Object.assign({
   key: '', sttModel: '', reportModel: '', start: '18:00', end: '10:00',
   folder: '', clientId: '', instructions: DEFAULT_INSTRUCTIONS,
 }, store.get('settings', {}));
+// v2: transcription moved to Whisper. Drop an old Gemini choice that was only ever the default.
+if (!settings.v) {
+  if (/^google\/gemini-(2\.5-flash|helium)$/.test(settings.sttModel || '')) settings.sttModel = '';
+  settings.v = 2; store.set('settings', settings);
+}
 
 let memos = [];
 let models = null;          // OpenRouter model list
@@ -268,19 +274,25 @@ function wav(samples) {
   }
   return new Blob([b], { type: 'audio/wav' });
 }
-/* Returns [{data: base64, format}] pieces ready for the audio model. */
-async function audioPieces(blob, name, mime) {
+/* Returns [{blob, format, original}] pieces ready for the transcription model.
+   Small files in a common format are sent as they are; anything else is decoded on the phone
+   and cut into 5-minute 16 kHz mono WAV pieces. forceSplit skips the as-is step. */
+const STT_FORMATS = ['mp3', 'wav', 'm4a', 'mp4', 'aac', 'ogg', 'oga', 'webm', 'flac', 'opus', 'mpga', 'mpeg'];
+async function audioPieces(blob, name, mime, stt, forceSplit) {
   const ext = extOf(name, mime);
-  if ((ext === 'mp3' || ext === 'wav') && blob.size <= DIRECT_MAX) return [{ data: await blobToBase64(blob), format: ext }];
+  if (!forceSplit) {
+    if (stt && STT_FORMATS.includes(ext) && blob.size <= STT_DIRECT_MAX) return [{ blob, format: ext, original: true }];
+    if (!stt && (ext === 'mp3' || ext === 'wav') && blob.size <= DIRECT_MAX) return [{ blob, format: ext, original: true }];
+  }
   let samples;
   try { samples = await decode16k(await blob.arrayBuffer()); }
   catch (e) {
-    if (blob.size <= DIRECT_MAX) return [{ data: await blobToBase64(blob), format: ext }]; // let the model try the original
-    throw new Error(`This phone can't decode this ${ext} file and it is too big to send as-is.`);
+    if (!forceSplit && blob.size <= DIRECT_MAX) return [{ blob, format: ext, original: true }]; // let the model try the original
+    throw new Error(`This phone can't decode this ${ext} file${forceSplit ? '' : ' and it is too big to send as-is'}.`);
   }
   if (!samples.length) throw new Error('The audio file is empty.');
   const per = CHUNK_SECONDS * RATE, out = [];
-  for (let i = 0; i < samples.length; i += per) out.push({ data: await blobToBase64(wav(samples.subarray(i, i + per))), format: 'wav' });
+  for (let i = 0; i < samples.length; i += per) out.push({ blob: wav(samples.subarray(i, i + per)), format: 'wav' });
   return out;
 }
 
@@ -296,14 +308,37 @@ async function orError(res) {
   try { const j = await res.json(); msg = (j.error && (j.error.metadata && j.error.metadata.raw ? j.error.message + ': ' + j.error.metadata.raw : j.error.message)) || msg; } catch {}
   if (res.status === 401) msg = 'OpenRouter rejected the API key. Check it in Settings.';
   if (res.status === 402) msg = 'OpenRouter says the account is out of credits.';
-  return new Error(msg);
+  const e = new Error(msg); e.status = res.status; return e;
 }
 function textOf(content) {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) return content.map(p => p.text || '').join('');
   return '';
 }
+/* Dedicated speech-to-text models (Whisper and friends) use OpenRouter's /audio/transcriptions;
+   chat models that accept audio (Gemini, Voxtral...) get the audio inside a chat message. */
+function isStt(id) {
+  const m = models && models.find(x => x.id === id);
+  if (m) return ((m.architecture && m.architecture.output_modalities) || []).includes('transcription');
+  return /whisper|transcribe/i.test(id);
+}
+async function transcribeStt(piece, idx) {
+  const fd = new FormData();
+  fd.append('file', piece.blob, `memo-part${idx + 1}.${piece.format}`);
+  fd.append('model', sttModel());
+  fd.append('response_format', 'json');
+  const res = await fetch(OR_BASE + '/audio/transcriptions', {
+    method: 'POST', body: fd,
+    headers: { Authorization: 'Bearer ' + settings.key, 'HTTP-Referer': location.origin, 'X-Title': 'Night Memos' },
+  });
+  if (!res.ok) throw await orError(res);
+  const j = await res.json();
+  if (j.error) throw new Error(j.error.message || 'transcription failed');
+  return String(j.text || '').trim() || '[no speech]';
+}
 async function transcribePiece(piece, idx, total) {
+  if (isStt(sttModel())) return transcribeStt(piece, idx);
+  const data = await blobToBase64(piece.blob);
   const part = total > 1 ? ` This is part ${idx + 1} of ${total} of one recording.` : '';
   const res = await fetch(OR_BASE + '/chat/completions', {
     method: 'POST', headers: orHeaders(),
@@ -312,7 +347,7 @@ async function transcribePiece(piece, idx, total) {
       messages: [{
         role: 'user', content: [
           { type: 'text', text: `Transcribe this voice memo word for word, in the language spoken.${part} Output only the transcript, with paragraph breaks where the speaker pauses. If there is no speech, output exactly: [no speech]` },
-          { type: 'input_audio', input_audio: { data: piece.data, format: piece.format } },
+          { type: 'input_audio', input_audio: { data, format: piece.format } },
         ],
       }],
     }),
@@ -326,11 +361,23 @@ async function transcribe(mm) {
   mm.state = 'work'; mm.progress = mm.driveId ? 'downloading…' : 'reading…'; renderMemos();
   const blob = await memoBlob(mm);
   mm.progress = 'preparing audio…'; renderMemos();
-  const pieces = await audioPieces(blob, mm.name, mm.mime || blob.type);
-  const texts = [];
-  for (let i = 0; i < pieces.length; i++) {
-    mm.progress = pieces.length > 1 ? `transcribing part ${i + 1}/${pieces.length}…` : 'transcribing…'; renderMemos();
-    texts.push(await transcribePiece(pieces[i], i, pieces.length));
+  const stt = isStt(sttModel());
+  const runAll = async pieces => {
+    const texts = [];
+    for (let i = 0; i < pieces.length; i++) {
+      mm.progress = pieces.length > 1 ? `transcribing part ${i + 1}/${pieces.length}…` : 'transcribing…'; renderMemos();
+      texts.push(await transcribePiece(pieces[i], i, pieces.length));
+    }
+    return texts;
+  };
+  const pieces = await audioPieces(blob, mm.name, mm.mime || blob.type, stt, false);
+  let texts;
+  try { texts = await runAll(pieces); }
+  catch (e) {
+    // The model refused the file as it was (format, size or timeout): convert it on the phone and try again.
+    if (!(pieces.length === 1 && pieces[0].original) || [401, 402, 429].includes(e.status)) throw e;
+    mm.progress = 'converting audio…'; renderMemos();
+    texts = await runAll(await audioPieces(blob, mm.name, mm.mime || blob.type, stt, true));
   }
   mm.transcript = texts.join('\n\n');
   mm.state = 'done';
@@ -534,21 +581,23 @@ function saveSettings() {
 async function loadModels() {
   if (models) return models;
   try {
-    const res = await fetch(OR_BASE + '/models');
+    const res = await fetch(OR_BASE + '/models?output_modalities=all');
     const j = await res.json();
     models = (j.data || []).sort((a, b) => (b.created || 0) - (a.created || 0));
   } catch { models = null; return null; }
-  const audio = models.filter(m => ((m.architecture && m.architecture.input_modalities) || []).includes('audio'));
+  const audio = models.filter(m => ((m.architecture && m.architecture.input_modalities) || []).includes('audio')
+    && /(^|,)(text|transcription)(,|$)/.test(((m.architecture && m.architecture.output_modalities) || []).join(',')));
+  // Speech-to-text models (Whisper etc.) first, then chat models that can listen.
+  audio.sort((a, b) => isStt(b.id) - isStt(a.id));
   $('audio-models').innerHTML = audio.map(m => `<option value="${esc(m.id)}">${esc(m.name || '')}</option>`).join('');
-  $('all-models').innerHTML = models.map(m => `<option value="${esc(m.id)}">${esc(m.name || '')}</option>`).join('');
+  $('all-models').innerHTML = models.filter(m => ((m.architecture && m.architecture.output_modalities) || ['text']).includes('text')).map(m => `<option value="${esc(m.id)}">${esc(m.name || '')}</option>`).join('');
   // If the built-in defaults aren't on OpenRouter, pick the newest sensible ones instead.
   if (!settings.reportModel && !models.some(m => m.id === DEFAULT_REPORT)) {
     const s = models.find(m => /^anthropic\/claude-sonnet-[\d.]+$/.test(m.id));
     if (s) { settings.reportModel = s.id; store.set('settings', settings); }
   }
   if (!settings.sttModel && !audio.some(m => m.id === DEFAULT_STT)) {
-    // Plain Google Gemini ids only: no ":batch" (too slow) and no "~...-latest" aliases.
-    const g = audio.find(m => /^google\/gemini-[\w.-]+$/.test(m.id) && m.pricing && m.pricing.audio);
+    const g = audio.find(m => /^openai\/whisper-large/.test(m.id)) || audio.find(m => isStt(m.id) && !/:batch|:free/.test(m.id));
     if (g) { settings.sttModel = g.id; store.set('settings', settings); }
   }
   if (!$('view-settings').hidden) {
