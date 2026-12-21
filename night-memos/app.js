@@ -61,10 +61,12 @@ function reportModel() { return settings.reportModel || DEFAULT_REPORT; }
 /* Recording time from the file name, e.g. Recording_20261220_233012.m4a, 2026-12-20 23.30.12.m4a */
 function timeFromName(name) {
   const r = /(20\d\d)[-_. ]?(0[1-9]|1[0-2])[-_. ]?(0[1-9]|[12]\d|3[01])[ _T-]*(?:at[ _]?)?([01]\d|2[0-3])[-_.:h ]?([0-5]\d)(?:[-_.:m ]?([0-5]\d))?/i;
-  const x = name.match(r);
-  if (!x) return null;
-  const t = new Date(+x[1], +x[2] - 1, +x[3], +x[4], +x[5], +(x[6] || 0));
-  return isNaN(t) ? null : t;
+  let x = name.match(r), t = null;
+  if (x) t = new Date(+x[1], +x[2] - 1, +x[3], +x[4], +x[5], +(x[6] || 0));
+  // Month first, e.g. "11-30-2026 21.31.m4a"
+  else if ((x = name.match(/(0?[1-9]|1[0-2])[-_.](0?[1-9]|[12]\d|3[01])[-_.](20\d\d)[ _T-]*([01]?\d|2[0-3])[-_.:h]([0-5]\d)(?:[-_.:]([0-5]\d))?/)))
+    t = new Date(+x[3], +x[1] - 1, +x[2], +x[4], +x[5], +(x[6] || 0));
+  return t && !isNaN(t) ? t : null;
 }
 
 /* ---------- memo list ---------- */
@@ -253,9 +255,97 @@ async function transcribePiece(piece, idx, total) {
   if (j.error) throw new Error(j.error.message || 'transcription failed');
   return textOf(j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content).trim();
 }
+/* ---------- long recordings: cut with ffmpeg in the browser ----------
+   ffmpeg (WebAssembly, served from this site) reads the file in place, a piece at a time, so a
+   recording of several hours never has to fit in the phone's memory. AAC/MP3/Opus audio is cut
+   without re-encoding, which is fast; anything else is converted to small mono MP3 pieces. */
+const SEGMENT_SECONDS = 600;
+let ffPromise = null;
+function getFF() {
+  if (!ffPromise) ffPromise = (async () => {
+    const { FFmpeg } = await import('./ffmpeg/index.js');
+    const ff = new FFmpeg();
+    const base = new URL('ffmpeg/core/', location.href).href;
+    await ff.load({ coreURL: base + 'ffmpeg-core.js', wasmURL: base + 'ffmpeg-core.wasm' });
+    return ff;
+  })().catch(e => { ffPromise = null; throw e; });
+  return ffPromise;
+}
+async function* ffSegments(file, isDone) {
+  const ff = await getFF();
+  const dir = '/in' + Date.now();
+  let log = '';
+  const onLog = ({ message }) => { log += message + '\n'; };
+  ff.on('log', onLog);
+  await ff.createDir(dir);
+  await ff.mount('WORKERFS', { files: [file] }, dir);
+  const src = `${dir}/${file.name}`;
+  try {
+    await ff.exec(['-hide_banner', '-i', src]);
+    const d = log.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+    if (!d) throw new Error('Could not read the length of this audio file.');
+    const dur = +d[1] * 3600 + +d[2] * 60 + +d[3];
+    const codec = ((log.match(/Audio:\s*(\w+)/) || [])[1] || '').toLowerCase();
+    const how = {
+      aac: ['m4a', 'audio/mp4', ['-c:a', 'copy', '-f', 'mp4']],
+      mp3: ['mp3', 'audio/mpeg', ['-c:a', 'copy', '-f', 'mp3']],
+      opus: ['ogg', 'audio/ogg', ['-c:a', 'copy', '-f', 'ogg']],
+    }[codec] || ['mp3', 'audio/mpeg', ['-ac', '1', '-ar', '16000', '-c:a', 'libmp3lame', '-b:a', '48k', '-f', 'mp3']];
+    const total = Math.max(1, Math.ceil(dur / SEGMENT_SECONDS));
+    for (let i = 0; i < total; i++) {
+      if (isDone(i)) { yield { cached: true, index: i, total }; continue; }
+      const out = `seg${i}.${how[0]}`;
+      log = '';
+      const rc = await ff.exec(['-hide_banner', '-ss', String(i * SEGMENT_SECONDS), '-t', String(SEGMENT_SECONDS), '-i', src, '-vn', ...how[2], '-y', out]);
+      if (rc !== 0) throw new Error('Could not cut the audio: ' + log.trim().split('\n').slice(-2).join(' '));
+      const data = await ff.readFile(out);
+      await ff.deleteFile(out).catch(() => {});
+      yield { blob: new Blob([data], { type: how[1] }), format: how[0], index: i, total };
+    }
+  } finally {
+    ff.off('log', onLog);
+    try { await ff.unmount(dir); await ff.deleteDir(dir); } catch {}
+  }
+}
+async function transcribeLong(mm, blob) {
+  const pk = i => `txp.${mm.key}.${i}`;
+  const texts = [];
+  if (!ffPromise) { mm.progress = 'loading audio tools (first time only, about 30 MB)…'; renderMemos(); }
+  for await (const seg of ffSegments(blob, i => store.get(pk(i), null) !== null)) {
+    if (seg.cached) { texts[seg.index] = store.get(pk(seg.index), ''); continue; }
+    mm.progress = `transcribing part ${seg.index + 1} of ${seg.total} (10 min each)…`; renderMemos();
+    let t;
+    for (let attempt = 1; ; attempt++) {
+      try { t = await transcribePiece(seg, seg.index, seg.total); break; }
+      catch (e) {
+        if (attempt >= 3 || [400, 401, 402, 413].includes(e.status)) throw e;
+        mm.progress = `part ${seg.index + 1}: OpenRouter hiccup, retrying…`; renderMemos();
+        await new Promise(r => setTimeout(r, 4000 * attempt));
+      }
+    }
+    texts[seg.index] = t;
+    store.set(pk(seg.index), t); // a failure later resumes from here
+  }
+  for (let i = 0; i < texts.length; i++) store.del(pk(i));
+  return texts;
+}
+
 async function transcribe(mm) {
-  mm.state = 'work'; mm.progress = mm.driveId ? 'downloading…' : 'reading…'; renderMemos();
+  mm.state = 'work'; mm.progress = 'reading…'; renderMemos();
   const blob = await memoBlob(mm);
+  if (blob.size > STT_DIRECT_MAX) {
+    let texts = null;
+    try { texts = await transcribeLong(mm, blob); }
+    catch (e) {
+      // ffmpeg could not run on this phone: fall back to the in-memory converter, for files it can handle.
+      if (e.status || blob.size > 60 * 1024 * 1024) throw e;
+    }
+    if (texts) {
+      mm.transcript = texts.join('\n\n'); mm.state = 'done';
+      store.set('tx.' + mm.key, mm.transcript); renderMemos();
+      return;
+    }
+  }
   mm.progress = 'preparing audio…'; renderMemos();
   const stt = isStt(sttModel());
   const runAll = async pieces => {

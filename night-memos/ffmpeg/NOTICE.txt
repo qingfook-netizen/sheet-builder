@@ -1,0 +1,2 @@
+ffmpeg.wasm (https://github.com/ffmpegwasm/ffmpeg.wasm), MIT; FFmpeg core (https://ffmpeg.org), LGPL/GPL.
+Copied unchanged from npm: @ffmpeg/ffmpeg 0.12.15 (dist/esm) and @ffmpeg/core 0.12.10 (dist/esm).
